@@ -191,26 +191,41 @@ async function compactData() {
     console.log(`  Finished compaction! Processed ${rowsProcessed} rows, written ${hoursWritten} hourly records.`);
 }
 
-/**
- * Fetches data for a specific date range from the University of Tartu weather archive.
- */
-async function fetchDataRange(start, end) {
-    const url = `https://meteo.physic.ut.ee/et/archive.php?do=data&` +
-        `begin%5Byear%5D=${start.year}&begin%5Bmon%5D=${start.month}&begin%5Bmday%5D=${start.day}&` +
-        `end%5Byear%5D=${end.year}&end%5Bmon%5D=${end.month}&end%5Bmday%5D=${end.day}&9=1&ok=+Esita+p%C3%A4ring+`;
+// The station's API serves fixed chunks of 1900 steps, numbered from the Unix epoch.
+const API_URL = 'https://meteo.physic.ut.ee/api/v1/series';
+const STEP_SECONDS = 5 * 60;
+const CHUNK_SECONDS = 1900 * STEP_SECONDS;
 
-    console.log(`Fetching data from ${start.year}-${start.month}-${start.day} to ${end.year}-${end.month}-${end.day}...`);
+/**
+ * Fetches one chunk of 5-minute mean temperatures as [{ time, temp }], time in Unix seconds.
+ */
+function fetchChunk(chunk) {
+    const url = `${API_URL}?params=temperature&step=5min&chunk=${chunk}`;
 
     return new Promise((resolve, reject) => {
         https.get(url, (res) => {
             if (res.statusCode !== 200) {
+                res.resume();
                 reject(new Error(`Request Failed. Status Code: ${res.statusCode}`));
                 return;
             }
             let data = '';
-            res.on('data', (chunk) => { data += chunk; });
-            res.on('end', () => resolve(data));
-        }).on('error', (e) => reject(e));
+            res.setEncoding('utf8');
+            res.on('data', (part) => { data += part; });
+            res.on('error', reject);
+            res.on('end', () => {
+                try {
+                    const json = JSON.parse(data);
+                    const temps = json['temperature.mean'];
+                    if (!Array.isArray(json.time) || (json.time.length > 0 && !Array.isArray(temps))) {
+                        throw new Error('Unexpected response format');
+                    }
+                    resolve(json.time.map((time, i) => ({ time, temp: temps[i] })));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        }).on('error', reject);
     });
 }
 
@@ -261,46 +276,33 @@ async function refreshData() {
         return;
     }
 
-    // Fetch in chunks of 1 year to avoid server timeouts
-    let currentStart = startDate;
-    while (currentStart < now) {
-        let currentEnd = new Date(currentStart);
-        currentEnd.setFullYear(currentStart.getFullYear() + 1);
-        if (currentEnd > now) currentEnd = now;
+    const startTime = startDate.getTime() / 1000;
+    const nowTime = now.getTime() / 1000;
+    const lastChunk = Math.floor(nowTime / CHUNK_SECONDS);
 
-        const startParams = {
-            year: currentStart.getFullYear(),
-            month: currentStart.getMonth() + 1,
-            day: currentStart.getDate()
-        };
-        const endParams = {
-            year: currentEnd.getFullYear(),
-            month: currentEnd.getMonth() + 1,
-            day: currentEnd.getDate()
-        };
-
+    console.log(`Fetching data from ${formatDate(startDate)} to ${formatDate(now)}...`);
+    let saved = 0;
+    for (let chunk = Math.floor(startTime / CHUNK_SECONDS); chunk <= lastChunk; chunk++) {
         try {
-            const rawData = await fetchDataRange(startParams, endParams);
-            const lines = rawData.split('\n');
-            const dataLines = lines.filter(line => {
-                const trimmed = line.trim();
-                return trimmed && !trimmed.startsWith('Aeg') && !trimmed.startsWith('<');
-            });
+            // Skip rows already stored, gaps, and the 5-minute step still being measured.
+            const rows = (await fetchChunk(chunk)).filter(({ time, temp }) =>
+                time >= startTime && time + STEP_SECONDS <= nowTime && temp != null);
 
-            if (dataLines.length > 0) {
-                fs.appendFileSync(outputFile, dataLines.join('\n') + '\n');
-                console.log(`  Saved ${dataLines.length} new records.`);
-            } else {
-                console.log(`  No new data found for this period.`);
+            if (rows.length > 0) {
+                const lines = rows.map(({ time, temp }) => `${formatDate(new Date(time * 1000))}, ${temp}`);
+                fs.appendFileSync(outputFile, lines.join('\n') + '\n');
+                saved += rows.length;
             }
         } catch (error) {
             console.error(`  Error fetching data:`, error.message);
+            // Fail the run so a broken data source is noticed; the next run resumes from here.
+            process.exitCode = 1;
             break;
         }
 
-        currentStart = currentEnd;
-        if (currentStart < now) await new Promise(r => setTimeout(r, 1000));
+        if (chunk < lastChunk) await new Promise(r => setTimeout(r, 200));
     }
+    console.log(`  Saved ${saved} new records.`);
 
     console.log("Refresh complete.");
     await compactData();
